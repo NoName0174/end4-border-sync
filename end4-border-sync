@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# end4-border-sync — wallpaper-aware borders for illogical-impulse
+# Watches wallpaper changes, extracts the dominant color, applies border + pulse
+
+# ── usage ──
+usage() {
+    cat <<'EOF'
+Usage: end4-border-sync [OPTIONS]
+
+Daemon that watches for wallpaper changes and updates borders + themes.
+
+OPTIONS:
+  --once      Run once (no loop) — useful for testing
+  --dry-run   Print what would be done, don't actually change anything
+  -h, --help  Show this help
+EOF
+    exit 0
+}
+
+ONCE=0
+DRY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --once) ONCE=1 ;;
+        --dry-run) DRY=1; ONCE=1 ;;
+        -h|--help) usage ;;
+        *) echo "Unknown: $1" >&2; usage ;;
+    esac
+    shift
+done
+
+# ── paths ──
+WPS="$HOME/.local/state/quickshell/user/generated/wallpaper/path.txt"
+CFG="$HOME/.config/illogical-impulse/config.json"
+VENV="$HOME/.local/state/quickshell/.venv"
+GEN="$HOME/.config/quickshell/ii/scripts/colors/generate_colors_material.py"
+FASTFETCH="$HOME/.config/fastfetch/config.jsonc"
+FOX_TXT="$HOME/.config/fastfetch/fox.txt"
+CACHE="$HOME/.cache/end4-border-sync"
+COLOR_CACHE="$CACHE/source_color.txt"
+LAST_FILE="$CACHE/last_wallpaper"
+
+mkdir -p "$CACHE"
+
+# ── helpers ──
+mk_rgba() {
+    local h="$1" a="$2"
+    printf "rgba(%02X%02X%02X%s)" $((16#${h:0:2})) $((16#${h:2:2})) $((16#${h:4:2})) "$a"
+}
+
+hex2ansi() {
+    local h="$1"
+    printf "38;2;%d;%d;%d" $((16#${h:0:2})) $((16#${h:2:2})) $((16#${h:4:2}))
+}
+
+# Ensure color is visible against dark backgrounds — lightens if too dark
+ensure_visible() {
+    local hex="$1" threshold=155
+    local r=$((16#${hex:0:2})) g=$((16#${hex:2:2})) b=$((16#${hex:4:2}))
+    local luma=$(( (r * 299 + g * 587 + b * 114) / 1000 ))
+    [ "$luma" -ge "$threshold" ] && echo "$hex" && return
+    r=$(( r + (255 - r) * 40 / 100 ))
+    g=$(( g + (255 - g) * 40 / 100 ))
+    b=$(( b + (255 - b) * 40 / 100 ))
+    printf "%02X%02X%02X" "$r" "$g" "$b"
+}
+
+get_wallpaper() {
+    if [ -f "$WPS" ]; then cat "$WPS"
+    elif [ -f "$CFG" ]; then jq -r '.background.wallpaperPath' "$CFG"
+    fi
+}
+
+get_mode() {
+    local m
+    m=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | tr -d "'")
+    [ "$m" = "prefer-dark" ] && echo "dark" || echo "light"
+}
+
+# ── accent extraction ──
+# Uses generate_colors_material.py --cache to get the source/scored color
+# (the actual dominant color from the image, not an M3 harmonized variant)
+get_source_color() {
+    local img="$1" mode="$2"
+    [ ! -f "$VENV/bin/activate" ] && return 1
+    [ ! -f "$GEN" ] && return 1
+
+    source "$VENV/bin/activate" 2>/dev/null || return 1
+    python3 "$GEN" --path "$img" --scheme scheme-expressive \
+        --termscheme "$(dirname "$GEN")/terminal/scheme-base.json" \
+        --blend_bg_fg --mode "$mode" --cache "$COLOR_CACHE" \
+        >/dev/null 2>&1
+    deactivate 2>/dev/null
+
+    if [ -f "$COLOR_CACHE" ]; then
+        local c
+        c=$(cat "$COLOR_CACHE" | tr -d '#\n')
+        [ -n "$c" ] && echo "$c" && return 0
+    fi
+    return 1
+}
+
+# Fallback: ImageMagick dominant color (faster, no venv needed)
+get_raw_dominant() {
+    local img="$1"
+    convert "$img" -resize "100x100!" -colors 5 -depth 8 \
+        -format "%c" histogram:info: 2>/dev/null | \
+        sed -n 's/^[[:space:]]*\([0-9]\+\):.*#\([0-9A-Fa-f]\{6\}\).*/\1 \2/p' | \
+        sort -rn | head -1 | awk '{print $2}'
+}
+
+# ── hyprctl interface ──
+set_border() {
+    local active="$1" inactive="$2"
+    [ "$DRY" -eq 1 ] && echo "  [dry] border active=$active" && return
+    hyprctl eval "hl.config{general={col={active_border=\"$active\",inactive_border=\"$inactive\"}}}" >/dev/null 2>&1
+}
+
+pulse() {
+    [ "$DRY" -eq 1 ] && echo "  [dry] pulse 4→1" && return
+    hyprctl eval "hl.config{general={border_size=4}}" >/dev/null 2>&1
+    sleep 0.12
+    hyprctl eval "hl.config{general={border_size=1}}" >/dev/null 2>&1
+}
+
+# ── fastfetch ──
+update_fastfetch() {
+    local hex="$1"
+    [ "$DRY" -eq 1 ] && echo "  [dry] fastfetch → #$hex" && return
+
+    local ansi
+    ansi=$(hex2ansi "$hex")
+
+    cat > "$CACHE/current.jsonc" <<EOF
+{
+    "\$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+    "logo": {
+        "source": "$FOX_TXT",
+        "padding": {
+            "top": 2,
+            "right": 4
+        },
+        "color": {
+            "1": "$ansi"
+        }
+    },
+    "display": {
+        "separator": " ➜  ",
+        "color": {
+            "keys": "$ansi"
+        }
+    },
+    "modules": [
+        "title",
+        "separator",
+        "os",
+        "host",
+        "kernel",
+        "uptime",
+        "packages",
+        "shell",
+        "wm",
+        "terminal",
+        "cpu",
+        "gpu",
+        "memory",
+        "break",
+        "colors"
+    ]
+}
+EOF
+
+    cp "$CACHE/current.jsonc" "$FASTFETCH"
+    echo "  fastfetch: #$hex"
+}
+
+sync_once() {
+    local wallpaper="$1"
+    echo ">> $wallpaper"
+
+    local mode
+    mode=$(get_mode)
+
+    # Get the actual dominant color from the image
+    local accent
+    accent=$(get_source_color "$wallpaper" "$mode")
+
+    # Fallback to ImageMagick if M3 pipeline fails
+    if [ -z "$accent" ]; then
+        accent=$(get_raw_dominant "$wallpaper")
+    fi
+
+    if [ -z "$accent" ]; then
+        echo "  no colors available"
+        return
+    fi
+
+    echo "  accent: #$accent"
+
+    local active inactive ffcolor
+    ffcolor=$(ensure_visible "$accent")
+    active=$(mk_rgba "$accent" "CC")
+    inactive=$(mk_rgba "$accent" "66")
+
+    echo "  border: $active"
+    set_border "$active" "$inactive"
+    pulse
+
+    update_fastfetch "$ffcolor"
+    echo "  done"
+}
+
+# ── main ──
+if [ "$ONCE" -eq 1 ]; then
+    WALLPAPER=$(get_wallpaper)
+    if [ -n "$WALLPAPER" ] && [ -f "$WALLPAPER" ]; then
+        sync_once "$WALLPAPER"
+    else
+        echo "no wallpaper" >&2
+        exit 1
+    fi
+    exit 0
+fi
+
+echo ">> daemon starting"
+WALLPAPER=$(get_wallpaper)
+if [ -n "$WALLPAPER" ] && [ -f "$WALLPAPER" ]; then
+    sync_once "$WALLPAPER"
+    echo "$WALLPAPER" > "$LAST_FILE"
+fi
+
+LAST="$WALLPAPER"
+while true; do
+    WALLPAPER=$(get_wallpaper)
+    if [ -n "$WALLPAPER" ] && [ "$WALLPAPER" != "$LAST" ] && [ -f "$WALLPAPER" ]; then
+        sync_once "$WALLPAPER"
+        echo "$WALLPAPER" > "$LAST_FILE"
+        LAST="$WALLPAPER"
+    fi
+    sleep 1
+done
