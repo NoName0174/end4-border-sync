@@ -1,5 +1,7 @@
 # end4-border-sync
 
+## This is not going to be updated, since I use end4- pC now, and I've switched to quicksync.
+
 Daemon that watches for wallpaper changes on `illogical-impulse` and syncs
 window borders + fastfetch colors to match.
 
